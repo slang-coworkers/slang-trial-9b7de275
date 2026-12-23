@@ -10618,7 +10618,7 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
         // file, so that functions imported from a module are scoped to that module's
         // compilation unit rather than the entry point's. A function whose file has no
         // compilation unit (e.g. a header pulled in with `#include`) keeps the module
-        // scope, which resolves to the entry point's compilation unit.
+        // scope.
         auto scope = findCompilationUnitScope(debugFunc->getFile());
         if (!scope)
             scope = findDebugScope(debugFunc);
