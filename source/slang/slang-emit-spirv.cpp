@@ -585,6 +585,11 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
     // Map a Slang IR instruction to the corresponding SPIR-V debug instruction.
     Dictionary<IRInst*, SpvInst*> m_mapIRInstToSpvDebugInst;
 
+    // Map a debug source file to the SpvInst of the DebugCompilationUnit emitted for
+    // it. One compilation unit exists per non-included source file, so this map
+    // resolves a debug record's parent scope from the file the record names.
+    Dictionary<IRInst*, SpvInst*> m_mapDebugSourceToCompilationUnit;
+
     /// Register that `irInst` maps to `spvInst`
     void registerInst(IRInst* irInst, SpvInst* spvInst)
     {
@@ -605,6 +610,17 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
     void registerDebugInst(IRInst* irInst, SpvInst* spvDebugInst)
     {
         m_mapIRInstToSpvDebugInst.add(irInst, spvDebugInst);
+    }
+
+    /// Get the DebugCompilationUnit of `source`, or null when no compilation unit was
+    /// emitted for that file. Files pulled in with `#include` have a DebugSource but no
+    /// compilation unit of their own.
+    SpvInst* findCompilationUnitScope(IRInst* source)
+    {
+        SpvInst* result = nullptr;
+        if (source)
+            m_mapDebugSourceToCompilationUnit.tryGetValue(source, result);
+        return result;
     }
 
     SpvInst* findDebugScope(IRInst* inst)
@@ -2370,6 +2386,7 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
                 // Use the first compilation unit processed as the module scope.
                 if (*emittedSpvInst)
                 {
+                    m_mapDebugSourceToCompilationUnit.addIfNotExists(source, *emittedSpvInst);
                     auto moduleInst = inst->getModule()->getModuleInst();
                     if (!m_mapIRInstToSpvDebugInst.containsKey(moduleInst))
                         registerDebugInst(moduleInst, *emittedSpvInst);
@@ -4752,7 +4769,15 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
         if (debugLevel <= DebugInfoLevel::Minimal)
             return;
 
-        auto scope = findDebugScope(globalInst->getModule()->getModuleInst());
+        // A global variable's parent scope is the compilation unit of the variable's own
+        // source file, so that variables imported from a module are scoped to that
+        // module's compilation unit rather than the entry point's.
+        auto loc = globalInst->findDecoration<IRDebugLocationDecoration>();
+        IRInst* source = loc ? loc->getSource() : m_defaultDebugSource;
+
+        auto scope = findCompilationUnitScope(source);
+        if (!scope)
+            scope = findDebugScope(globalInst->getModule()->getModuleInst());
         if (!scope)
             return;
 
@@ -4761,9 +4786,6 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
         auto varType = tryGetPointedToType(&builder, globalInst->getDataType());
         auto debugType = emitDebugType(varType, false);
 
-        // Use default debug source and line info similar to struct debug type emission
-        auto loc = globalInst->findDecoration<IRDebugLocationDecoration>();
-        IRInst* source = loc ? loc->getSource() : m_defaultDebugSource;
         IRInst* line = loc ? loc->getLine() : builder.getIntValue(builder.getUIntType(), 0);
         IRInst* col = loc ? loc->getCol() : line;
 
@@ -10580,13 +10602,26 @@ struct SPIRVEmitContext : public SourceEmitterBase, public SPIRVEmitSharedContex
         IRDebugFunction* debugFunc,
         IRFunc* irFunc = nullptr)
     {
+        // A function without an IRDebugFunction (e.g. a compiler-synthesized
+        // initializer, which must not receive source-level debug info) has no debug
+        // record to emit.
+        if (!debugFunc)
+            return nullptr;
+
         SpvInst* debugFuncInfo = nullptr;
-        if (debugFunc && m_mapIRInstToSpvInst.tryGetValue(debugFunc, debugFuncInfo))
+        if (m_mapIRInstToSpvInst.tryGetValue(debugFunc, debugFuncInfo))
         {
             return debugFuncInfo;
         }
 
-        auto scope = findDebugScope(debugFunc);
+        // A function's parent scope is the compilation unit of the function's own source
+        // file, so that functions imported from a module are scoped to that module's
+        // compilation unit rather than the entry point's. A function whose file has no
+        // compilation unit (e.g. a header pulled in with `#include`) keeps the module
+        // scope.
+        auto scope = findCompilationUnitScope(debugFunc->getFile());
+        if (!scope)
+            scope = findDebugScope(debugFunc);
         if (!scope)
             return nullptr;
 
